@@ -1,12 +1,20 @@
 import { getSupabase, getCurrentSessionUser } from './supabase-client';
 import type { TabGroup } from './types';
 
-export async function setGroupFavorite(groupId: string, favorite: boolean): Promise<void> {
+export function setGroupFavorite(groupId: string, favorite: boolean) {
+  return setGroupFlag(groupId, { is_favorite: favorite });
+}
+
+export function setGroupFixed(groupId: string, fixed: boolean) {
+  return setGroupFlag(groupId, { is_fixed: fixed });
+}
+
+async function setGroupFlag(groupId: string, flag: { is_favorite: boolean } | { is_fixed: boolean }) {
   const supabase = await getSupabase();
   const user = await getCurrentSessionUser();
   if (!user) throw new Error('ログインしてください。');
   const { error } = await supabase.from('tab_groups')
-    .update({ is_favorite: favorite })
+    .update(flag)
     .eq('id', groupId)
     .eq('user_id', user.id)
     .select('id')
@@ -48,15 +56,6 @@ export async function getGroup(groupId: string): Promise<TabGroup | null> {
     .eq('user_id', user.id).eq('id', groupId).maybeSingle();
   if (error) throw error;
   return data ? orderedGroup(data as TabGroup) : null;
-}
-
-export async function setGroupFixed(groupId: string, fixed: boolean): Promise<void> {
-  const supabase = await getSupabase();
-  const user = await getCurrentSessionUser();
-  if (!user) throw new Error('ログインしてください。');
-  const { error } = await supabase.from('tab_groups').update({ is_fixed: fixed })
-    .eq('id', groupId).eq('user_id', user.id).select('id').single();
-  if (error) throw error;
 }
 
 export async function consumeRestoredTabs(groupId: string, tabIds: string[]): Promise<void> {

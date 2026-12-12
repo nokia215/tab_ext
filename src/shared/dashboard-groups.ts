@@ -6,11 +6,12 @@ import { buildDefaultGroupTitle, deleteGroup, setGroupFavorite, setGroupFixed, u
 import { getErrorMessage } from './status';
 import type { TabGroup } from './types';
 
+type WriteQueue = { tail: Promise<void>; committed: boolean; error: string | undefined };
+
 // Group selection, editing and optimistic updates shared by both dashboards.
 export class DashboardGroups {
-  private fixedWrites = new Map<string, { tail: Promise<void>; committed: boolean; error: string | undefined }>();
-
-  private favoriteWrites = new Map<string, { tail: Promise<void>; committed: boolean; error: string | undefined }>();
+  private readonly fixedWrites = new Map<string, WriteQueue>();
+  private readonly favoriteWrites = new Map<string, WriteQueue>();
 
   async waitForGroupUpdates(groupId: string) {
     while (this.hasGroupUpdates(groupId)) {
@@ -24,6 +25,7 @@ export class DashboardGroups {
   hasGroupUpdates(groupId: string) {
     return this.fixedWrites.has(groupId) || this.favoriteWrites.has(groupId);
   }
+
   constructor(
     private readonly state: DashboardState,
     private readonly render: (focus?: FocusState) => void,
@@ -57,7 +59,7 @@ export class DashboardGroups {
 
   removeGroupsFromState(groupIds: string[]) {
     this.setGroups(removeGroupsFromCollection(this.state.allGroups, groupIds));
-    this.state.selectedGroupIds = reconcileGroupIds(this.state.selectedGroupIds, this.state.allGroups);
+    this.reconcileSelectedGroupIds(this.state.allGroups);
     this.reconcileExpandedGroupIds(this.state.allGroups);
   }
 
@@ -154,7 +156,7 @@ export class DashboardGroups {
     if (!window.confirm(`1 グループ / ${group.tabs.length} タブを削除します。固定グループも削除されます。よろしいですか？`)) return;
     this.state.actionBusy = true;
     this.setGroups(this.state.allGroups.filter((item) => item.id !== groupId));
-    this.state.selectedGroupIds = reconcileGroupIds(this.state.selectedGroupIds, this.state.allGroups);
+    this.reconcileSelectedGroupIds(this.state.allGroups);
     this.state.pageStatus = 'グループを削除しています。';
     this.render();
 
@@ -195,12 +197,7 @@ export class DashboardGroups {
       return;
     }
 
-    if (this.state.expandedGroupIds.includes(groupId)) {
-      this.state.expandedGroupIds = this.state.expandedGroupIds.filter((value) => value !== groupId);
-    } else {
-      this.state.expandedGroupIds = [...this.state.expandedGroupIds, groupId];
-    }
-
+    this.state.expandedGroupIds = toggleGroupId(this.state.expandedGroupIds, groupId);
     this.render();
   }
 
@@ -215,77 +212,62 @@ export class DashboardGroups {
     this.render();
   }
 
-  async handleToggleFixedGroup(groupId: string) {
-    if (this.state.actionBusy || this.state.refreshBusy) return;
-    const group = this.findGroup(groupId);
-    if (!group) return;
-    const revision = this.state.sessionRevision;
-    const fixed = !group.is_fixed;
-    const queue = this.fixedWrites.get(groupId) ?? { tail: Promise.resolve(), committed: group.is_fixed, error: undefined };
-    this.updateGroup(groupId, (item) => ({ ...item, is_fixed: fixed }));
-    this.state.pageStatus = '固定設定を保存しています。';
-    this.state.pendingUpdates += 1;
-    const write = queue.tail.then(async () => {
-      if (revision !== this.state.sessionRevision) return;
-      try {
-        await setGroupFixed(groupId, fixed);
-        queue.committed = fixed;
-        queue.error = undefined;
-        if (revision === this.state.sessionRevision && queue.tail === write) {
-          this.state.pageStatus = fixed ? '固定しました。復元後も内容を保持します。' : '固定を解除しました。次の復元から削除します。';
-        }
-      } catch (error) {
-        queue.error = getErrorMessage(error);
-        if (revision === this.state.sessionRevision && queue.tail === write) {
-          this.updateGroup(groupId, (item) => ({ ...item, is_fixed: queue.committed }));
-          this.state.pageStatus = `固定設定の保存失敗: ${getErrorMessage(error)}`;
-        }
-      }
-    }).finally(() => {
-      if (queue.tail === write) this.fixedWrites.delete(groupId);
-      this.state.pendingUpdates -= 1;
-      this.render();
-    });
-    queue.tail = write;
-    this.fixedWrites.set(groupId, queue);
-    this.render();
-    await write;
+  handleToggleFixedGroup(groupId: string) {
+    return this.toggleGroupFlag(groupId, 'is_fixed');
   }
 
-  async handleToggleFavoriteGroup(groupId: string) {
+  handleToggleFavoriteGroup(groupId: string) {
+    return this.toggleGroupFlag(groupId, 'is_favorite');
+  }
+
+  private async toggleGroupFlag(groupId: string, field: 'is_fixed' | 'is_favorite') {
     if (this.state.actionBusy || this.state.refreshBusy) return;
     const group = this.findGroup(groupId);
     if (!group) return;
+
     const revision = this.state.sessionRevision;
-    const favorite = !group.is_favorite;
-    const queue = this.favoriteWrites.get(groupId) ?? { tail: Promise.resolve(), committed: group.is_favorite, error: undefined };
-    this.updateGroup(groupId, (item) => ({ ...item, is_favorite: favorite }));
+    const enabled = !group[field];
+    const isFixed = field === 'is_fixed';
+    const writes = isFixed ? this.fixedWrites : this.favoriteWrites;
+    const save = isFixed ? setGroupFixed : setGroupFavorite;
+    const queue = writes.get(groupId) ?? { tail: Promise.resolve(), committed: group[field], error: undefined };
+
+    this.updateGroup(groupId, (item) => ({ ...item, [field]: enabled }));
+    if (isFixed) this.state.pageStatus = '固定設定を保存しています。';
     this.state.pendingUpdates += 1;
+
     const write = queue.tail.then(async () => {
       if (revision !== this.state.sessionRevision) return;
       try {
-        await setGroupFavorite(groupId, favorite);
-        queue.committed = favorite;
+        await save(groupId, enabled);
+        queue.committed = enabled;
         queue.error = undefined;
-        if (revision === this.state.sessionRevision && queue.tail === write) {
-          this.state.pageStatus = favorite
-            ? `「${group.title ?? '(untitled)'}」をお気に入りに追加しました。`
-            : `「${group.title ?? '(untitled)'}」をお気に入りから外しました。`;
-        }
       } catch (error) {
         queue.error = getErrorMessage(error);
         if (revision === this.state.sessionRevision && queue.tail === write) {
-          this.updateGroup(groupId, (item) => ({ ...item, is_favorite: queue.committed }));
-          this.state.pageStatus = `お気に入りの更新失敗: ${queue.error}`;
+          this.updateGroup(groupId, (item) => ({ ...item, [field]: queue.committed }));
+          this.state.pageStatus = isFixed
+            ? `固定設定の保存失敗: ${queue.error}`
+            : `お気に入りの更新失敗: ${queue.error}`;
         }
+        return;
+      }
+
+      if (revision !== this.state.sessionRevision || queue.tail !== write) return;
+      if (isFixed) {
+        this.state.pageStatus = enabled ? '固定しました。復元後も内容を保持します。' : '固定を解除しました。次の復元から削除します。';
+      } else {
+        this.state.pageStatus = enabled
+          ? `「${group.title ?? '(untitled)'}」をお気に入りに追加しました。`
+          : `「${group.title ?? '(untitled)'}」をお気に入りから外しました。`;
       }
     }).finally(() => {
-      if (queue.tail === write) this.favoriteWrites.delete(groupId);
+      if (queue.tail === write) writes.delete(groupId);
       this.state.pendingUpdates -= 1;
       this.render();
     });
     queue.tail = write;
-    this.favoriteWrites.set(groupId, queue);
+    writes.set(groupId, queue);
     this.render();
     await write;
   }
